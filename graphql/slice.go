@@ -7,6 +7,66 @@ import (
 	"golang.org/x/sync/semaphore"
 )
 
+// MarshalSlice marshals a slice of elements sequentially, writing each result
+// into the returned Array. It mirrors MarshalSliceConcurrently's per-element
+// semantics (a FieldContext with Index set, per-element panic recovery, and
+// Null in place of an element that could not be marshalled) but runs inline,
+// with no goroutines.
+//
+// Cancellation also matches MarshalSliceConcurrently: with workerLimit > 0 and
+// more than one element, it stops when ctx is done, reports ctx.Err() once and
+// sets the elements not yet marshalled to Null (where the concurrent version's
+// semaphore acquire would fail). With workerLimit 0, or a single element, it
+// marshals every element regardless of ctx.
+//
+// Generated code uses it for element types whose marshaling can never block
+// (no resolver fields and no runtime field directives, transitively). For
+// those, the goroutine fan-out of MarshalSliceConcurrently adds no concurrency,
+// only overhead.
+func MarshalSlice(
+	ctx context.Context,
+	length int,
+	workerLimit int64,
+	omitPanicHandler bool,
+	marshalElement func(ctx context.Context, i int) Marshaler,
+) Array {
+	ret := make(Array, length)
+	if length == 0 {
+		return ret
+	}
+
+	stopOnCancel := workerLimit > 0 && length > 1
+	for i := range length {
+		fc := &FieldContext{
+			Index: &i,
+		}
+		childCtx := WithFieldContext(ctx, fc)
+		if stopOnCancel {
+			if err := ctx.Err(); err != nil {
+				AddError(childCtx, err)
+				for j := i; j < length; j++ {
+					ret[j] = Null
+				}
+				break
+			}
+		}
+		if omitPanicHandler {
+			ret[i] = marshalElement(childCtx, i)
+			continue
+		}
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					AddError(childCtx, Recover(childCtx, r))
+					ret[i] = Null
+				}
+			}()
+			ret[i] = marshalElement(childCtx, i)
+		}()
+	}
+	return ret
+}
+
 // MarshalSliceConcurrently marshals a slice of elements concurrently, writing
 // each result into the returned Array.
 //

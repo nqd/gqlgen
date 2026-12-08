@@ -48,6 +48,15 @@ type Data struct {
 
 	// cachedBatchFieldTypes is populated on first use by batchFieldTypes.
 	cachedBatchFieldTypes map[string]bool
+
+	// allMarshalCanBlock is the schema-wide result of marshalCanBlockTypes. Like
+	// allBatchFieldTypes it is set when a schema is split into one Data instance per
+	// schema file, so the transitive analysis can see the whole type graph instead
+	// of only the objects declared in one file.
+	allMarshalCanBlock map[string]bool
+
+	// cachedMarshalCanBlock is populated on first use by marshalCanBlockTypes.
+	cachedMarshalCanBlock map[string]bool
 }
 
 func (d *Data) HasEmbeddableSources() bool {
@@ -125,6 +134,104 @@ func (d *Data) BatchImplementors(name string) []InterfaceImplementor {
 		}
 	}
 	return impls
+}
+
+// marshalCanBlockTypes returns the set of GraphQL type names whose marshaler can
+// block — dispatch a goroutine and wait for it — computing it on first use.
+//
+// A type's marshaler blocks if the object dispatches at least one concurrent
+// field (a resolver or context-method), has a field with a runtime directive
+// (directive implementations are user code and may do I/O), or has an inline
+// field whose type transitively blocks (resolving that field marshals the
+// field's type inline).
+// An interface or union blocks if any implementor blocks. Every analysed object,
+// interface and union has an entry (true or false), so MarshalElementCanBlock can
+// tell an analysed non-blocking type from one the analysis never saw.
+//
+// A list whose element type never blocks can be marshaled sequentially instead
+// of through MarshalSliceConcurrently, saving a goroutine + FieldContext per
+// element. The analysis is a sound over-approximation: when in doubt it reports
+// blocking, so no concurrency is lost.
+func (d *Data) marshalCanBlockTypes() map[string]bool {
+	if d.allMarshalCanBlock != nil {
+		return d.allMarshalCanBlock
+	}
+	if d.cachedMarshalCanBlock != nil {
+		return d.cachedMarshalCanBlock
+	}
+
+	blocks := make(map[string]bool, len(d.Objects)+len(d.Interfaces))
+	for name := range d.Interfaces {
+		blocks[name] = false
+	}
+
+	// Seed: an object blocks if it dispatches at least one concurrent field or
+	// runs a directive implementation on any field.
+	for _, obj := range d.Objects {
+		blocks[obj.Name] = false
+		for _, f := range obj.Fields {
+			if f.IsConcurrent() || f.HasDirectives() {
+				blocks[obj.Name] = true
+				break
+			}
+		}
+	}
+
+	// Propagate along inline-field and implementor edges until stable. Only inline
+	// fields matter here; a concurrent field already made its object block above.
+	for changed := true; changed; {
+		changed = false
+		for _, obj := range d.Objects {
+			if blocks[obj.Name] {
+				continue
+			}
+			for _, f := range obj.Fields {
+				if f.IsConcurrent() || f.TypeReference == nil || f.TypeReference.Definition == nil {
+					continue
+				}
+				if blocks[f.TypeReference.Definition.Name] {
+					blocks[obj.Name] = true
+					changed = true
+					break
+				}
+			}
+		}
+		for name, iface := range d.Interfaces {
+			if blocks[name] {
+				continue
+			}
+			for _, impl := range iface.Implementors {
+				if blocks[impl.Name] {
+					blocks[name] = true
+					changed = true
+					break
+				}
+			}
+		}
+	}
+
+	d.cachedMarshalCanBlock = blocks
+	return blocks
+}
+
+// MarshalElementCanBlock reports whether marshaling an element of the given type
+// can block, and so must use MarshalSliceConcurrently rather than the sequential
+// MarshalSlice. elem.Definition follows through list wrappers, so the innermost
+// named type decides it for lists of lists. Scalars and enums never block. Any
+// other type the analysis did not see is treated conservatively as blocking.
+func (d *Data) MarshalElementCanBlock(elem *config.TypeReference) bool {
+	if elem == nil || elem.Definition == nil {
+		return true
+	}
+	switch elem.Definition.Kind {
+	case ast.Scalar, ast.Enum:
+		return false
+	}
+	blocks, known := d.marshalCanBlockTypes()[elem.Definition.Name]
+	if !known {
+		return true
+	}
+	return blocks
 }
 
 // ChildFieldType represents a unique object type referenced as a return type

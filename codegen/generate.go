@@ -142,6 +142,9 @@ func addBuild(filename string, p *ast.Position, data *Data, builds *map[string]*
 		// whose implementors are spread across files would only register batch parents
 		// for the implementors that happen to share the interface's file.
 		allBatchFieldTypes: data.batchFieldTypes(),
+		// Same reason as allBatchFieldTypes: the can-block analysis is transitive over
+		// the whole type graph, which a single per-schema build cannot see on its own.
+		allMarshalCanBlock: data.marshalCanBlockTypes(),
 	}
 }
 

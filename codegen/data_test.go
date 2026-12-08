@@ -228,6 +228,133 @@ func TestData_HasBatchFields(t *testing.T) {
 	assert.True(t, d.HasBatchResolverFields())
 }
 
+// blockTestObject builds an object whose fields are described by (fieldName ->
+// return type name). A field is a plain inline getter unless marked resolver.
+func blockTestObject(name string, disableConcurrency bool) *Object {
+	return &Object{
+		Definition:         &ast.Definition{Name: name},
+		DisableConcurrency: disableConcurrency,
+	}
+}
+
+func addField(obj *Object, name, returnType string, resolver bool) {
+	f := &Field{
+		FieldDefinition: &ast.FieldDefinition{Name: name},
+		Object:          obj,
+		IsResolver:      resolver,
+	}
+	if returnType != "" {
+		f.TypeReference = &config.TypeReference{Definition: &ast.Definition{Name: returnType}}
+	}
+	obj.Fields = append(obj.Fields, f)
+}
+
+func TestData_MarshalElementCanBlock(t *testing.T) {
+	// Getter: only inline getters, never blocks.
+	getter := blockTestObject("Getter", false)
+	addField(getter, "id", "ID", false)
+
+	// Resolver: has a resolver field, so its marshaler dispatches and blocks.
+	resolver := blockTestObject("Resolver", false)
+	addField(resolver, "computed", "ID", true)
+
+	// Transitive: only inline getters, but one points at Resolver, so resolving it
+	// inline marshals a blocking type.
+	transitive := blockTestObject("Transitive", false)
+	addField(transitive, "child", "Resolver", false)
+
+	// Mutation-style object: a resolver field, but concurrency disabled, so it never
+	// dispatches a goroutine.
+	noConcurrency := blockTestObject("NoConcurrency", true)
+	addField(noConcurrency, "computed", "ID", true)
+
+	// Directive: only inline getters, but one field runs a directive
+	// implementation, which is user code and may block.
+	directive := blockTestObject("Directive", false)
+	addField(directive, "id", "ID", false)
+	directive.Fields[0].Directives = []*Directive{{
+		DirectiveDefinition: &ast.DirectiveDefinition{
+			Name:      "auth",
+			Locations: []ast.DirectiveLocation{ast.LocationFieldDefinition},
+		},
+		Name: "auth",
+	}}
+
+	// CompileTimeDirective: a directive with SkipRuntime (like @goField) never
+	// runs at request time, so it does not block.
+	compileTime := blockTestObject("CompileTimeDirective", false)
+	addField(compileTime, "id", "ID", false)
+	compileTime.Fields[0].Directives = []*Directive{{
+		DirectiveDefinition: &ast.DirectiveDefinition{
+			Name:      "goField",
+			Locations: []ast.DirectiveLocation{ast.LocationFieldDefinition},
+		},
+		Name:            "goField",
+		DirectiveConfig: config.DirectiveConfig{SkipRuntime: true},
+	}}
+
+	// Cycle of pure getters must terminate and report non-blocking.
+	cycleA := blockTestObject("CycleA", false)
+	cycleB := blockTestObject("CycleB", false)
+	addField(cycleA, "b", "CycleB", false)
+	addField(cycleB, "a", "CycleA", false)
+
+	d := Data{
+		Objects: Objects{
+			getter, resolver, transitive, noConcurrency, directive, compileTime, cycleA, cycleB,
+		},
+		Interfaces: map[string]*Interface{
+			// Blocks because one implementor (Resolver) blocks.
+			"Node": {
+				Definition: &ast.Definition{Name: "Node"},
+				Implementors: []InterfaceImplementor{
+					{Definition: &ast.Definition{Name: "Getter"}},
+					{Definition: &ast.Definition{Name: "Resolver"}},
+				},
+			},
+			// All implementors are pure getters.
+			"Inert": {
+				Definition:   &ast.Definition{Name: "Inert"},
+				Implementors: []InterfaceImplementor{{Definition: &ast.Definition{Name: "Getter"}}},
+			},
+		},
+	}
+
+	ref := func(name string) *config.TypeReference {
+		return &config.TypeReference{Definition: &ast.Definition{Name: name}}
+	}
+	kindRef := func(name string, kind ast.DefinitionKind) *config.TypeReference {
+		return &config.TypeReference{Definition: &ast.Definition{Name: name, Kind: kind}}
+	}
+
+	cases := map[string]struct {
+		elem *config.TypeReference
+		want bool
+	}{
+		"pure getter object":              {elem: ref("Getter"), want: false},
+		"object with resolver field":      {elem: ref("Resolver"), want: true},
+		"transitively blocking object":    {elem: ref("Transitive"), want: true},
+		"resolver with concurrency off":   {elem: ref("NoConcurrency"), want: false},
+		"getter cycle terminates":         {elem: ref("CycleA"), want: false},
+		"field with runtime directive":    {elem: ref("Directive"), want: true},
+		"compile-time directive only":     {elem: ref("CompileTimeDirective"), want: false},
+		"interface with blocking impl":    {elem: ref("Node"), want: true},
+		"interface with only getter impl": {elem: ref("Inert"), want: false},
+		"scalar type":                     {elem: kindRef("String", ast.Scalar), want: false},
+		"enum type":                       {elem: kindRef("Color", ast.Enum), want: false},
+		"unanalysed object is conservative": {
+			elem: kindRef("Missing", ast.Object),
+			want: true,
+		},
+		"nil element is conservative": {elem: nil, want: true},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, tc.want, d.MarshalElementCanBlock(tc.elem))
+		})
+	}
+}
+
 func TestData_BatchImplementors(t *testing.T) {
 	d := Data{
 		Objects: Objects{

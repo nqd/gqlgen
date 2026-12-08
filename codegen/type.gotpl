@@ -151,11 +151,19 @@
 				{{- end }}
 				{{- end }}
 				{{- if not $type.IsScalar }}
+					{{- if $.MarshalElementCanBlock $type.Elem }}
 					ret := graphql.MarshalSliceConcurrently(ctx, len(v), {{ $.Config.Exec.WorkerLimit }}, {{ $.Config.OmitPanicHandler }}, func(ctx context.Context, i int) graphql.Marshaler {
 						fc := graphql.GetFieldContext(ctx)
 						fc.Result = &v[i]
 						return {{$.ECDot}}{{ $type.Elem.MarshalFunc }}(ctx, {{$.ECArg}}sel, v[i])
 					})
+					{{- else }}
+					ret := graphql.MarshalSlice(ctx, len(v), {{ $.Config.Exec.WorkerLimit }}, {{ $.Config.OmitPanicHandler }}, func(ctx context.Context, i int) graphql.Marshaler {
+						fc := graphql.GetFieldContext(ctx)
+						fc.Result = &v[i]
+						return {{$.ECDot}}{{ $type.Elem.MarshalFunc }}(ctx, {{$.ECArg}}sel, v[i])
+					})
+					{{- end }}
 				{{- else }}
 					ret := make(graphql.Array, len(v))
 					for i := range v {
